@@ -9,33 +9,41 @@ using XpSystem.Api.Auth;
 using XpSystem.Api.Data;
 
 var builder = WebApplication.CreateBuilder(args);
+var isTesting = builder.Environment.IsEnvironment("Testing");
 
 builder.Services.AddControllers();
 
 // ---- Keycloak / JWT ----
 var keycloak = builder.Configuration.GetSection("Keycloak");
-var jwksUrl = keycloak["JwksAddress"]!;
+IEnumerable<SecurityKey> signingKeys = Array.Empty<SecurityKey>();
 
-// 启动时从内部地址取一次 Keycloak 的签名公钥（容器内解析不了 *.localhost）
-IEnumerable<SecurityKey>? signingKeys = null;
-using (var http = new HttpClient())
+if (!isTesting)
 {
-    for (var attempt = 1; attempt <= 10 && signingKeys is null; attempt++)
+    var jwksUrl = keycloak["JwksAddress"]!;
+
+    // 启动时从内部地址取一次 Keycloak 的签名公钥（容器内解析不了 *.localhost）
+    IEnumerable<SecurityKey>? loaded = null;
+    using (var http = new HttpClient())
     {
-        try
+        for (var attempt = 1; attempt <= 10 && loaded is null; attempt++)
         {
-            var jwksJson = await http.GetStringAsync(jwksUrl);
-            signingKeys = new JsonWebKeySet(jwksJson).GetSigningKeys();
-        }
-        catch (Exception)
-        {
-            await Task.Delay(TimeSpan.FromSeconds(3));
+            try
+            {
+                var jwksJson = await http.GetStringAsync(jwksUrl);
+                loaded = new JsonWebKeySet(jwksJson).GetSigningKeys();
+            }
+            catch (Exception)
+            {
+                await Task.Delay(TimeSpan.FromSeconds(3));
+            }
         }
     }
-}
 
-if (signingKeys is null || !signingKeys.Any())
-    throw new InvalidOperationException($"Kunne ikke hente JWKS fra {jwksUrl}");
+    if (loaded is null || !loaded.Any())
+        throw new InvalidOperationException($"Kunne ikke hente JWKS fra {jwksUrl}");
+
+    signingKeys = loaded;
+}
 
 builder.Services.AddAuthentication(JwtBearerDefaults.AuthenticationScheme)
     .AddJwtBearer(options =>
@@ -102,9 +110,14 @@ builder.Services.AddOpenApi(options =>
     });
 });
 
-// EF Core + PostgreSQL
+// EF Core：生产用 PostgreSQL，测试用内存库
 builder.Services.AddDbContext<XpSystemDbContext>(options =>
-    options.UseNpgsql(builder.Configuration.GetConnectionString("Default")));
+{
+    if (isTesting)
+        options.UseInMemoryDatabase("xpsystem-tests");
+    else
+        options.UseNpgsql(builder.Configuration.GetConnectionString("Default"));
+});
 
 builder.Services.AddScoped<IPlayerRepository, EfPlayerRepository>();
 builder.Services.AddScoped<PlayerService>();
@@ -116,7 +129,10 @@ var app = builder.Build();
 using (var scope = app.Services.CreateScope())
 {
     var db = scope.ServiceProvider.GetRequiredService<XpSystemDbContext>();
-    db.Database.Migrate();
+    if (app.Environment.IsEnvironment("Testing"))
+        db.Database.EnsureCreated();
+    else
+        db.Database.Migrate();
 }
 
 app.MapOpenApi();
@@ -141,3 +157,6 @@ app.MapHealthChecks("/health");
 app.Run();
 
 public partial class Program { }
+
+//`isTesting` 这一支是关键：测试环境下不去取 JWKS（否则 `dotnet test` 会因为连不上 `keycloak:8080` 卡 30 秒然后崩）、
+// 数据库换成内存库、不跑迁移。
